@@ -16,10 +16,12 @@ import {
   emptyTrashThreads,
   filterThreadsForFolder,
   FOLDER_META,
+  mergeFolderPages,
   moveThreadToFolder,
   setThreadUnread,
   stripHtmlToSnippet,
   summaryToThread,
+  upsertFolderThread,
   toSendAttachments,
   type MailApi,
   type MailboxInfo,
@@ -197,35 +199,32 @@ export default function App() {
   }, []);
 
   const mergeIncomingThread = useCallback((prev: MailThread[], item: MailThread): MailThread => {
-    const previous = prev.find((thread) => thread.id === item.id);
+    const previous = prev.find(
+      (thread) => thread.id === item.id && thread.folder === item.folder
+    );
     const keepDetail =
       previous &&
       previous.id === selectedRef.current &&
+      previous.folder === item.folder &&
       previous.messages.some((message) => message.bodyHtml && !message.id.endsWith('-preview'));
     if (keepDetail && previous) {
-      return { ...previous, unread: item.unread, folder: item.folder, subject: item.subject };
+      return {
+        ...previous,
+        unread: item.unread,
+        folder: item.folder,
+        subject: item.subject,
+        messageIds: item.messageIds ?? previous.messageIds,
+      };
     }
     return item;
   }, []);
 
   const applyFolderFetchResults = useCallback(
     (prev: MailThread[], results: FolderFetch[]): MailThread[] => {
-      const next = new Map<string, MailThread>();
-      for (const thread of prev) next.set(thread.id, thread);
-
-      for (const result of results) {
-        if (result.kind !== 'ok') continue;
-        for (const [id, thread] of [...next.entries()]) {
-          if (thread.folder === result.folder) next.delete(id);
-        }
-        for (const thread of result.threads) {
-          next.set(thread.id, mergeIncomingThread(prev, thread));
-        }
-      }
-
-      return [...next.values()].sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      );
+      const pages = results
+        .filter((result): result is Extract<FolderFetch, { kind: 'ok' }> => result.kind === 'ok')
+        .map((result) => ({ folder: result.folder, threads: result.threads }));
+      return mergeFolderPages(prev, pages, mergeIncomingThread);
     },
     [mergeIncomingThread]
   );
@@ -383,12 +382,21 @@ export default function App() {
       if (document.visibilityState === 'visible') resume();
     };
     const onPageShow = () => resume();
+    const onFocus = () => resume();
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('focus', onFocus);
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void reload({ silent: true });
+      }
+    }, 45_000);
     return () => {
       window.clearTimeout(resumeTimer);
+      window.clearInterval(poll);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('focus', onFocus);
     };
   }, [authed, reload]);
 
@@ -465,10 +473,14 @@ export default function App() {
     };
   }, [paletteQuery, paletteOpen, api]);
 
-  const selectedThread = useMemo(
-    () => threads.find((thread) => thread.id === selectedThreadId) ?? null,
-    [threads, selectedThreadId]
-  );
+  const selectedThread = useMemo(() => {
+    if (!selectedThreadId) return null;
+    return (
+      threads.find((thread) => thread.id === selectedThreadId && thread.folder === activeFolder) ??
+      threads.find((thread) => thread.id === selectedThreadId) ??
+      null
+    );
+  }, [activeFolder, selectedThreadId, threads]);
 
   useEffect(() => {
     if (focusedIndex >= visibleThreads.length) {
@@ -537,12 +549,22 @@ export default function App() {
     [api]
   );
 
+
+  const findThreadById = useCallback(
+    (threadId: string, folder: FolderId = activeFolder) =>
+      threads.find((thread) => thread.id === threadId && thread.folder === folder),
+    [activeFolder, threads]
+  );
+
   const handleOpenThread = useCallback(
     (thread: MailThread) => {
       selectedRef.current = thread.folder === 'drafts' ? selectedRef.current : thread.id;
       void (async () => {
         try {
-          const full = detailToThread(await api.thread(thread.id), thread.folder);
+          const full = {
+            ...detailToThread(await api.thread(thread.id), thread.folder),
+            messageIds: thread.messageIds,
+          };
           if (thread.folder === 'drafts') {
             const message = full.messages[full.messages.length - 1];
             const raw = full.rawSubject && full.rawSubject !== '(Sin asunto)' ? full.rawSubject : '';
@@ -554,16 +576,15 @@ export default function App() {
             });
             return;
           }
-          setThreads((prev) => {
-            const exists = prev.some((item) => item.id === thread.id);
-            if (!exists) return [full, ...prev];
-            return prev.map((item) => (item.id === thread.id ? full : item));
-          });
+          setThreads((prev) => upsertFolderThread(prev, full));
           setSelectedThreadId(thread.id);
-          const unreadIds = full.messages.filter((message) => message.unread).map((message) => message.id);
+          const unreadIds = (thread.messageIds?.length
+            ? full.messages.filter((message) => thread.messageIds?.includes(message.id) && message.unread)
+            : full.messages.filter((message) => message.unread)
+          ).map((message) => message.id);
           if (unreadIds.length) {
             await Promise.all(unreadIds.map((id) => api.markRead(id)));
-            setThreads((prev) => setThreadUnread(prev, thread.id, false));
+            setThreads((prev) => setThreadUnread(prev, thread.id, false, thread.folder));
             const next = await api.mailboxes();
             setMailboxes(next);
             setCounts(countsFromMailboxes(next));
@@ -578,13 +599,13 @@ export default function App() {
 
   const handleArchiveThread = useCallback(
     (threadId: string) => {
-      const target = threads.find((thread) => thread.id === threadId);
+      const target = findThreadById(threadId);
       if (!target || target.folder === 'archive' || target.folder === 'trash') return;
       const previousFolder = target.folder;
       const previousUnread = target.unread;
       const wasReading = selectedThreadId === threadId;
 
-      setThreads((prev) => moveThreadToFolder(prev, threadId, 'archive'));
+      setThreads((prev) => moveThreadToFolder(prev, threadId, 'archive', previousFolder));
       if (wasReading) {
         setSelectedThreadId(null);
         setDeepReading(false);
@@ -603,7 +624,12 @@ export default function App() {
             void (async () => {
               await Promise.all(ids.map((id) => api.move(id, previousMailbox)));
               setThreads((prev) =>
-                setThreadUnread(moveThreadToFolder(prev, threadId, previousFolder), threadId, previousUnread)
+                setThreadUnread(
+                  moveThreadToFolder(prev, threadId, previousFolder, 'archive'),
+                  threadId,
+                  previousUnread,
+                  previousFolder
+                )
               );
               const restored = await api.mailboxes();
               setMailboxes(restored);
@@ -612,26 +638,31 @@ export default function App() {
           });
         } catch (err) {
           setThreads((prev) =>
-            setThreadUnread(moveThreadToFolder(prev, threadId, previousFolder), threadId, previousUnread)
+            setThreadUnread(
+              moveThreadToFolder(prev, threadId, previousFolder, 'archive'),
+              threadId,
+              previousUnread,
+              previousFolder
+            )
           );
           if (wasReading) setSelectedThreadId(threadId);
           showNotice(messageOf(err));
         }
       })();
     },
-    [api, resolveIds, selectedThreadId, showNotice, threads]
+    [api, findThreadById, resolveIds, selectedThreadId, showNotice, threads]
   );
 
   const handleTrashThread = useCallback(
     (threadId: string) => {
-      const target = threads.find((thread) => thread.id === threadId);
+      const target = findThreadById(threadId);
       if (!target || target.folder === 'trash') return;
       const previousFolder = target.folder;
       const previousUnread = target.unread;
       const wasReading = selectedThreadId === threadId;
       const previousMailbox = mailboxes.find((mailbox) => mailbox.folder === previousFolder)?.id;
 
-      setThreads((prev) => moveThreadToFolder(prev, threadId, 'trash'));
+      setThreads((prev) => moveThreadToFolder(prev, threadId, 'trash', previousFolder));
       if (wasReading) {
         setSelectedThreadId(null);
         setDeepReading(false);
@@ -649,7 +680,12 @@ export default function App() {
             void (async () => {
               await Promise.all(ids.map((id) => api.move(id, previousMailbox)));
               setThreads((prev) =>
-                setThreadUnread(moveThreadToFolder(prev, threadId, previousFolder), threadId, previousUnread)
+                setThreadUnread(
+                  moveThreadToFolder(prev, threadId, previousFolder, 'trash'),
+                  threadId,
+                  previousUnread,
+                  previousFolder
+                )
               );
               const restored = await api.mailboxes();
               setMailboxes(restored);
@@ -658,25 +694,30 @@ export default function App() {
           });
         } catch (err) {
           setThreads((prev) =>
-            setThreadUnread(moveThreadToFolder(prev, threadId, previousFolder), threadId, previousUnread)
+            setThreadUnread(
+              moveThreadToFolder(prev, threadId, previousFolder, 'trash'),
+              threadId,
+              previousUnread,
+              previousFolder
+            )
           );
           if (wasReading) setSelectedThreadId(threadId);
           showNotice(messageOf(err));
         }
       })();
     },
-    [api, mailboxes, resolveIds, selectedThreadId, showNotice, threads]
+    [api, findThreadById, mailboxes, resolveIds, selectedThreadId, showNotice, threads]
   );
 
   const handleMoveToInbox = useCallback(
     (threadId: string) => {
-      const target = threads.find((thread) => thread.id === threadId);
+      const target = findThreadById(threadId);
       if (!target || (target.folder !== 'trash' && target.folder !== 'archive')) return;
       const previousFolder = target.folder;
       const previousUnread = target.unread;
       const wasReading = selectedThreadId === threadId;
 
-      setThreads((prev) => moveThreadToFolder(prev, threadId, 'inbox'));
+      setThreads((prev) => moveThreadToFolder(prev, threadId, 'inbox', previousFolder));
       if (wasReading) {
         setSelectedThreadId(null);
         setDeepReading(false);
@@ -698,7 +739,12 @@ export default function App() {
               if (!origin) return;
               await Promise.all(ids.map((id) => api.move(id, origin)));
               setThreads((prev) =>
-                setThreadUnread(moveThreadToFolder(prev, threadId, previousFolder), threadId, previousUnread)
+                setThreadUnread(
+                  moveThreadToFolder(prev, threadId, previousFolder, 'inbox'),
+                  threadId,
+                  previousUnread,
+                  previousFolder
+                )
               );
               const restored = await api.mailboxes();
               setMailboxes(restored);
@@ -707,14 +753,19 @@ export default function App() {
           });
         } catch (err) {
           setThreads((prev) =>
-            setThreadUnread(moveThreadToFolder(prev, threadId, previousFolder), threadId, previousUnread)
+            setThreadUnread(
+              moveThreadToFolder(prev, threadId, previousFolder, 'inbox'),
+              threadId,
+              previousUnread,
+              previousFolder
+            )
           );
           if (wasReading) setSelectedThreadId(threadId);
           showNotice(messageOf(err));
         }
       })();
     },
-    [api, mailboxes, resolveIds, selectedThreadId, showNotice, threads]
+    [api, findThreadById, mailboxes, resolveIds, selectedThreadId, showNotice, threads]
   );
 
   const handleRestoreThread = useCallback(
@@ -726,7 +777,7 @@ export default function App() {
 
   const handlePermanentDeleteThread = useCallback(
     (threadId: string) => {
-      const target = threads.find((thread) => thread.id === threadId);
+      const target = findThreadById(threadId);
       if (!target || target.folder !== 'trash') return;
       const wasReading = selectedThreadId === threadId;
 
@@ -737,7 +788,7 @@ export default function App() {
         confirmLabel: 'Borrar definitivamente',
         onConfirm: () => {
           setConfirmDialog(null);
-          setThreads((prev) => prev.filter((thread) => thread.id !== threadId));
+          setThreads((prev) => prev.filter((thread) => !(thread.id === threadId && thread.folder === 'trash')));
           if (wasReading) {
             setSelectedThreadId(null);
             setDeepReading(false);
@@ -759,18 +810,18 @@ export default function App() {
         },
       });
     },
-    [api, resolveIds, selectedThreadId, showNotice, threads]
+    [api, findThreadById, resolveIds, selectedThreadId, showNotice, threads]
   );
 
   const handleToggleUnread = useCallback(
     (threadId: string, nextUnread: boolean) => {
-      const target = threads.find((thread) => thread.id === threadId);
+      const target = findThreadById(threadId);
       if (!target) return;
       void (async () => {
         try {
           const ids = await resolveIds(target);
           await Promise.all(ids.map((id) => (nextUnread ? api.markUnread(id) : api.markRead(id))));
-          setThreads((prev) => setThreadUnread(prev, threadId, nextUnread));
+          setThreads((prev) => setThreadUnread(prev, threadId, nextUnread, target.folder));
           const next = await api.mailboxes();
           setMailboxes(next);
           setCounts(countsFromMailboxes(next));
@@ -779,7 +830,7 @@ export default function App() {
         }
       })();
     },
-    [api, resolveIds, showNotice, threads]
+    [api, findThreadById, resolveIds, showNotice, threads]
   );
 
   const handleEmptyTrash = useCallback(() => {
@@ -940,7 +991,7 @@ export default function App() {
           const html = await api.messageHtml(messageId, true);
           setThreads((prev) =>
             prev.map((thread) =>
-              thread.id === selectedRef.current
+              thread.id === selectedRef.current && thread.folder === (selectedThread?.folder ?? activeFolder)
                 ? {
                     ...thread,
                     messages: thread.messages.map((message) =>
@@ -957,25 +1008,30 @@ export default function App() {
         }
       })();
     },
-    [api, showNotice]
+    [activeFolder, api, selectedThread?.folder, showNotice]
   );
 
   const handleTrustSender = useCallback(
     (email: string) => {
-      const current = threads.find((thread) => thread.id === selectedRef.current);
+      const current =
+        threads.find((thread) => thread.id === selectedRef.current && thread.folder === activeFolder) ??
+        threads.find((thread) => thread.id === selectedRef.current);
       if (!current) return;
       void (async () => {
         try {
           await api.trustSender(email);
-          const full = detailToThread(await api.thread(current.id), current.folder);
-          setThreads((prev) => prev.map((thread) => (thread.id === full.id ? full : thread)));
+          const full = {
+            ...detailToThread(await api.thread(current.id), current.folder),
+            messageIds: current.messageIds,
+          };
+          setThreads((prev) => upsertFolderThread(prev, full));
           showNotice('Remitente de confianza');
         } catch (err) {
           showNotice(messageOf(err));
         }
       })();
     },
-    [api, showNotice, threads]
+    [activeFolder, api, showNotice, threads]
   );
 
   const loadMoreSearch = useCallback(() => {

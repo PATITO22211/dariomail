@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod events;
 pub mod jmap;
 pub mod routes;
 pub mod sanitize;
@@ -47,9 +48,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let trust = Arc::new(crate::trust::TrustedSenders::load(
         &cfg.trusted_senders_path,
     )?);
+    let events = crate::events::EventHub::start(jmap.clone());
     let state = AppState {
         cfg: Arc::new(cfg),
         jmap,
+        events,
         limiter: Arc::new(auth::LoginLimiter::default()),
         trust,
     };

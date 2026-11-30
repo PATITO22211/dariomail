@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::auth::{self, LoginLimiter};
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::events::EventHub;
 use crate::jmap::OutboundAttachment;
 use crate::jmap::{display_name, valid_blob_id, JmapClient, OutboundMail};
 use crate::sanitize::html_to_text;
@@ -25,6 +26,7 @@ use crate::trust::TrustedSenders;
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub jmap: Arc<JmapClient>,
+    pub events: Arc<EventHub>,
     pub limiter: Arc<LoginLimiter>,
     pub trust: Arc<TrustedSenders>,
 }
@@ -505,22 +507,19 @@ async fn blob(
         .map_err(|_| ApiError::Upstream("No se pudo escribir el adjunto".into()))
 }
 
-async fn events(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+async fn events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<
+    axum::response::sse::Sse<
+        impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>
+            + Send
+            + 'static,
+    >,
+    ApiError,
+> {
     auth::require_session(&state.cfg.secret, &headers)?;
-    let upstream = state.jmap.open_events().await?;
-    let stream =
-        upstream
-            .bytes_stream()
-            .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::other(err))
-            });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
-        .header(CACHE_CONTROL, "no-cache, no-store")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(stream))
-        .map_err(|_| ApiError::Upstream("No se pudo abrir el canal".into()))
+    Ok(state.events.subscriber_stream())
 }
 
 fn no_store(status: StatusCode, body: Value, cookie: Option<String>) -> Response {

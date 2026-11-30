@@ -234,6 +234,7 @@ pub fn assemble_thread_page(
     threads: &[ThreadEmails],
     emails: &[EmailRecord],
     limit: usize,
+    mailbox_id: Option<&str>,
 ) -> ThreadPage {
     let mut summaries = Vec::new();
     for id in query_ids {
@@ -241,24 +242,41 @@ pub fn assemble_thread_page(
             continue;
         };
         let thread = threads.iter().find(|thread| thread.id == rep.thread_id);
-        let message_ids = thread
+        let all_message_ids = thread
             .map(|thread| thread.email_ids.clone())
             .filter(|ids| !ids.is_empty())
             .unwrap_or_else(|| vec![rep.id.clone()]);
         let related: Vec<&EmailRecord> = if emails.is_empty() {
             vec![rep]
         } else {
-            message_ids
+            all_message_ids
                 .iter()
                 .filter_map(|mid| emails.iter().find(|email| &email.id == mid))
                 .collect()
         };
-        let newest = related
+        let scoped: Vec<&EmailRecord> = match mailbox_id {
+            Some(mailbox) => related
+                .iter()
+                .copied()
+                .filter(|email| email.mailbox_ids.iter().any(|id| id == mailbox))
+                .collect(),
+            None => related.clone(),
+        };
+        let newest = scoped
             .iter()
             .max_by(|a, b| a.received_at.cmp(&b.received_at))
             .copied()
             .unwrap_or(rep);
-        let unread = related.iter().any(|email| !email.seen);
+        let unread = scoped.iter().any(|email| !email.seen);
+        let message_ids: Vec<String> = if mailbox_id.is_some() && !scoped.is_empty() {
+            all_message_ids
+                .iter()
+                .filter(|mid| scoped.iter().any(|email| &email.id == *mid))
+                .cloned()
+                .collect()
+        } else {
+            all_message_ids
+        };
         let sender = newest.from.first().cloned().unwrap_or(Person {
             name: "Desconocido".into(),
             email: "".into(),
@@ -748,7 +766,14 @@ mod tests {
         };
         let mut all = emails.clone();
         all.push(extra);
-        let page = assemble_thread_page(&["e2".into(), "e1".into()], &emails, &threads, &all, 2);
+        let page = assemble_thread_page(
+            &["e2".into(), "e1".into()],
+            &emails,
+            &threads,
+            &all,
+            2,
+            Some("in"),
+        );
         assert_eq!(page.threads.len(), 2);
         assert_eq!(page.threads[0].subject, "Monografía");
         assert_eq!(page.threads[0].raw_subject, "Re: Re: Monografía");
@@ -828,6 +853,87 @@ mod tests {
         assert!(detail.messages[0].remote_images_blocked);
         assert!(detail.messages[0].body_html.contains("Hola"));
         assert_eq!(detail.messages[0].attachments[0].blob_id, "blob-1");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn email(
+        id: &str,
+        thread_id: &str,
+        mailbox: &str,
+        received_at: &str,
+        from_email: &str,
+        from_name: &str,
+        subject: &str,
+        preview: &str,
+        seen: bool,
+    ) -> EmailRecord {
+        EmailRecord {
+            id: id.into(),
+            thread_id: thread_id.into(),
+            mailbox_ids: vec![mailbox.into()],
+            seen,
+            from: vec![Person {
+                name: from_name.into(),
+                email: from_email.into(),
+            }],
+            to: vec![],
+            cc: vec![],
+            subject: subject.into(),
+            preview: preview.into(),
+            received_at: received_at.into(),
+            message_ids: vec![],
+            in_reply_to: vec![],
+            references: vec![],
+            attachments: vec![],
+            html: String::new(),
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn assemble_uses_only_emails_in_the_requested_mailbox() {
+        let sent = email(
+            "e-sent",
+            "t1",
+            "se",
+            "2026-11-30T17:10:39Z",
+            "dario@dariomsi.com",
+            "Dario",
+            "Hola",
+            "Te adoro",
+            true,
+        );
+        let reply = email(
+            "e-reply",
+            "t1",
+            "in",
+            "2026-11-30T17:11:35Z",
+            "soppabr@gmail.com",
+            "Sofia",
+            "Re: Hola",
+            "Respuesta",
+            false,
+        );
+        let all = vec![sent.clone(), reply.clone()];
+        let threads = vec![ThreadEmails {
+            id: "t1".into(),
+            email_ids: vec!["e-sent".into(), "e-reply".into()],
+        }];
+        let inbox = assemble_thread_page(&["e-reply".into()], &all, &threads, &all, 1, Some("in"));
+        assert_eq!(inbox.threads.len(), 1);
+        assert_eq!(inbox.threads[0].sender.email, "soppabr@gmail.com");
+        assert_eq!(inbox.threads[0].preview, "Respuesta");
+        assert_eq!(inbox.threads[0].date, "2026-11-30T17:11:35Z");
+        assert_eq!(inbox.threads[0].message_ids, vec!["e-reply"]);
+        assert!(inbox.threads[0].unread);
+
+        let sent_page =
+            assemble_thread_page(&["e-sent".into()], &all, &threads, &all, 1, Some("se"));
+        assert_eq!(sent_page.threads[0].sender.email, "dario@dariomsi.com");
+        assert_eq!(sent_page.threads[0].preview, "Te adoro");
+        assert_eq!(sent_page.threads[0].date, "2026-11-30T17:10:39Z");
+        assert_eq!(sent_page.threads[0].message_ids, vec!["e-sent"]);
+        assert!(!sent_page.threads[0].unread);
     }
 
     #[test]
