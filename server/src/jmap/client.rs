@@ -114,7 +114,7 @@ impl JmapClient {
                 anchor.as_deref(),
             ))
             .await?;
-        self.finish_page(&session.account_id, first, limit as usize)
+        self.finish_page(&session.account_id, first, limit as usize, Some(mailbox_id))
             .await
     }
 
@@ -141,7 +141,7 @@ impl JmapClient {
             ))
             .await?;
         let mut page = self
-            .finish_page(&session.account_id, first, limit as usize)
+            .finish_page(&session.account_id, first, limit as usize, mailbox_id)
             .await?;
         let boxes = self.mailboxes().await?;
         for thread in &mut page.threads {
@@ -160,6 +160,7 @@ impl JmapClient {
         account_id: &str,
         first: serde_json::Value,
         limit: usize,
+        mailbox_id: Option<&str>,
     ) -> Result<ThreadPage, ApiError> {
         let calls = parse_method_responses(&first)?;
         let query_ids = string_ids(method_payload(&calls, "q")?.get("ids"))?;
@@ -185,7 +186,7 @@ impl JmapClient {
             parse_email_list(method_payload(&parse_method_responses(&third)?, "e")?.get("list"))?
         };
         Ok(assemble_thread_page(
-            &query_ids, &reps, &threads, &emails, limit,
+            &query_ids, &reps, &threads, &emails, limit, mailbox_id,
         ))
     }
 

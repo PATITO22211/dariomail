@@ -68,6 +68,7 @@ async fn session_urls_threads_html_and_send() {
             .unwrap(),
         ),
         cfg: std::sync::Arc::new(cfg.clone()),
+        events: dariomail::events::EventHub::inert(),
         limiter: std::sync::Arc::new(LoginLimiter::default()),
         trust: std::sync::Arc::new(TrustedSenders::load(&cfg.trusted_senders_path).unwrap()),
     };

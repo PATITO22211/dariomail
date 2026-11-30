@@ -77,6 +77,49 @@ function normalizeText(value: string): string {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
+
+export function folderThreadKey(folder: FolderId, id: string): string {
+  return `${folder}:${id}`;
+}
+
+export function sameFolderThread(
+  thread: Pick<MailThread, 'id' | 'folder'>,
+  id: string,
+  folder?: FolderId
+): boolean {
+  return thread.id === id && (folder == null || thread.folder === folder);
+}
+
+export function upsertFolderThread(threads: MailThread[], item: MailThread): MailThread[] {
+  const index = threads.findIndex(
+    (thread) => thread.id === item.id && thread.folder === item.folder
+  );
+  if (index < 0) return [item, ...threads];
+  return threads.map((thread, current) => (current === index ? item : thread));
+}
+
+export function mergeFolderPages(
+  prev: MailThread[],
+  pages: { folder: FolderId; threads: MailThread[] }[],
+  mergeIncoming: (prev: MailThread[], item: MailThread) => MailThread = (_prev, item) => item
+): MailThread[] {
+  const next = new Map<string, MailThread>();
+  for (const thread of prev) {
+    next.set(folderThreadKey(thread.folder, thread.id), thread);
+  }
+  for (const page of pages) {
+    for (const [key, thread] of [...next.entries()]) {
+      if (thread.folder === page.folder) next.delete(key);
+    }
+    for (const thread of page.threads) {
+      next.set(folderThreadKey(thread.folder, thread.id), mergeIncoming(prev, thread));
+    }
+  }
+  return [...next.values()].sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  );
+}
+
 export function filterThreadsForFolder(
   threads: MailThread[],
   folder: FolderId,
@@ -141,20 +184,22 @@ export function getFolderCounts(threads: MailThread[]): Record<FolderId, number>
 export function setThreadUnread(
   threads: MailThread[],
   threadId: string,
-  unread: boolean
+  unread: boolean,
+  folder?: FolderId
 ): MailThread[] {
   return threads.map((thread) =>
-    thread.id === threadId ? { ...thread, unread } : thread
+    sameFolderThread(thread, threadId, folder) ? { ...thread, unread } : thread
   );
 }
 
 export function moveThreadToFolder(
   threads: MailThread[],
   threadId: string,
-  targetFolder: FolderId
+  targetFolder: FolderId,
+  fromFolder?: FolderId
 ): MailThread[] {
   return threads.map((thread) =>
-    thread.id === threadId
+    sameFolderThread(thread, threadId, fromFolder)
       ? {
           ...thread,
           folder: targetFolder,

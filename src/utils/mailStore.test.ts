@@ -9,12 +9,14 @@ import {
   formatEditorialTimestamp,
   getFolderCounts,
   isComposeReady,
+  mergeFolderPages,
   moveThreadToFolder,
   sanitizeEmailHtml,
   saveDraftThread,
   sendEmailThread,
   setThreadUnread,
   stripHtmlToSnippet,
+  upsertFolderThread,
 } from './mailStore';
 
 const CURRENT_USER: Participant = {
@@ -272,4 +274,95 @@ test('filterCommands supports bilingual Spanish and English aliases', () => {
   assert.equal(filterCommands(commands, 'sent').length, 1);
   assert.equal(filterCommands(commands, 'claro').length, 1);
   assert.equal(filterCommands(commands, '').length, 2);
+});
+
+test('mergeFolderPages keeps the same thread in inbox and sent', () => {
+  const inboxCopy: MailThread = {
+    id: 'thr-shared',
+    folder: 'inbox',
+    subject: 'Hola',
+    unread: true,
+    updatedAt: '2026-11-30T17:11:35Z',
+    messages: [message('m-reply', elena, 'Respuesta')],
+  };
+  const sentCopy: MailThread = {
+    id: 'thr-shared',
+    folder: 'sent',
+    subject: 'Hola',
+    unread: false,
+    updatedAt: '2026-11-30T17:10:39Z',
+    messages: [message('m-sent', CURRENT_USER, 'Te adoro')],
+  };
+  const merged = mergeFolderPages(
+    [],
+    [
+      { folder: 'inbox', threads: [inboxCopy] },
+      { folder: 'sent', threads: [sentCopy] },
+    ]
+  );
+  assert.equal(merged.length, 2);
+  assert.ok(merged.some((thread) => thread.folder === 'inbox' && thread.unread));
+  assert.ok(merged.some((thread) => thread.folder === 'sent' && !thread.unread));
+  assert.deepEqual(
+    filterThreadsForFolder(merged, 'inbox', '').map((thread) => thread.id),
+    ['thr-shared']
+  );
+  assert.deepEqual(
+    filterThreadsForFolder(merged, 'sent', '').map((thread) => thread.id),
+    ['thr-shared']
+  );
+});
+
+test('opening a sent copy does not overwrite the inbox copy', () => {
+  const inboxCopy: MailThread = {
+    id: 'thr-shared',
+    folder: 'inbox',
+    subject: 'Hola',
+    unread: true,
+    updatedAt: '2026-11-30T17:11:35Z',
+    messages: [message('m-reply', elena, 'Respuesta')],
+  };
+  const sentCopy: MailThread = {
+    id: 'thr-shared',
+    folder: 'sent',
+    subject: 'Hola',
+    unread: false,
+    updatedAt: '2026-11-30T17:10:39Z',
+    messages: [message('m-sent', CURRENT_USER, 'Te adoro')],
+  };
+  const opened: MailThread = {
+    ...sentCopy,
+    messages: [sentCopy.messages[0], inboxCopy.messages[0]],
+  };
+  const updated = upsertFolderThread([inboxCopy, sentCopy], opened);
+  const inbox = updated.find((thread) => thread.folder === 'inbox');
+  const sent = updated.find((thread) => thread.folder === 'sent');
+  assert.equal(inbox?.messages.length, 1);
+  assert.equal(inbox?.unread, true);
+  assert.equal(sent?.messages.length, 2);
+});
+
+test('setThreadUnread and moveThreadToFolder only touch the given folder copy', () => {
+  const inboxCopy: MailThread = {
+    id: 'thr-shared',
+    folder: 'inbox',
+    subject: 'Hola',
+    unread: true,
+    updatedAt: '2026-11-30T17:11:35Z',
+    messages: [message('m-reply', elena, 'Respuesta')],
+  };
+  const sentCopy: MailThread = {
+    id: 'thr-shared',
+    folder: 'sent',
+    subject: 'Hola',
+    unread: false,
+    updatedAt: '2026-11-30T17:10:39Z',
+    messages: [message('m-sent', CURRENT_USER, 'Te adoro')],
+  };
+  const marked = setThreadUnread([inboxCopy, sentCopy], 'thr-shared', false, 'inbox');
+  assert.equal(marked.find((thread) => thread.folder === 'inbox')?.unread, false);
+  assert.equal(marked.find((thread) => thread.folder === 'sent')?.folder, 'sent');
+  const moved = moveThreadToFolder(marked, 'thr-shared', 'archive', 'inbox');
+  assert.equal(moved.find((thread) => thread.id === 'thr-shared' && thread.folder === 'archive')?.subject, 'Hola');
+  assert.equal(moved.find((thread) => thread.folder === 'sent')?.id, 'thr-shared');
 });

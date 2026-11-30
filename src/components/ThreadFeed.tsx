@@ -466,7 +466,7 @@ export function ThreadFeed({
 
   return (
     <SwipeableThreadRow
-      key={thread.id}
+      key={`${folder}-${thread.id}`}
       threadId={thread.id}
       actions={swipeActions}
       swipeEnabled={swipeEnabled}
